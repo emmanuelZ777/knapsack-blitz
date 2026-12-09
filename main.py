@@ -1,265 +1,253 @@
-"""0/1 knapsack, exact, any mix of the four bounds the brief promises."""
+"""Exact 0/1 knapsack, any mix of the four bounds the brief promises."""
 import os
 
+SHIFT = 40
+LOW = (1 << SHIFT) - 1
+UNSET = 1 << 62
 
-def dp_caps(items, W):
-    dp = [0] * (W + 1)
+
+def parse_case(blob, pos):
+    """Pull one (items, capacity) case out of the flattened input."""
+    n = blob[pos]
+    cap = blob[pos + 1]
+    pos += 2
+    stop = pos + 2 * n
+    weights = blob[pos:stop:2]
+    values = blob[pos + 1:stop:2]
+    items = [(w, v) for w, v in zip(weights, values) if w <= cap and v > 0]
+    return items, cap, stop
+
+
+def keep_undominated(items):
+    """An item no heavier and no less valuable makes another useless."""
+    items = sorted(items, key=lambda p: (p[0], -p[1]))
+    kept = []
+    floor = -1
     for w, v in items:
-        for c in range(W, w - 1, -1):
-            a = dp[c - w] + v
-            if a > dp[c]:
-                dp[c] = a
-    return dp[W]
+        if v > floor:
+            kept.append((w, v))
+            floor = v
+    return kept
 
 
-def dp_vals(items, W, totv):
-    INF = 1 << 62
-    dp = [INF] * (totv + 1)
-    dp[0] = 0
-    best = 0
+def best_by_capacity(items, cap):
+    table = [0] * (cap + 1)
     for w, v in items:
-        hi = best + v
+        for c in range(cap, w - 1, -1):
+            cand = table[c - w] + v
+            if cand > table[c]:
+                table[c] = cand
+    return table[cap]
+
+
+def best_by_value(items, cap, value_sum):
+    table = [UNSET] * (value_sum + 1)
+    table[0] = 0
+    reach = 0
+    for w, v in items:
+        top = reach + v
+        window = table[:top + 1 - v]
         if w:
-            add = w.__add__
-            dp[v:hi + 1] = list(map(min, dp[v:hi + 1], map(add, dp[:hi + 1 - v])))
+            moved = [x + w for x in window]
+            table[v:top + 1] = [a if a < b else b for a, b in zip(table[v:top + 1], moved)]
         else:
-            dp[v:hi + 1] = dp[:hi + 1 - v]
-        best = hi
-    for t in range(best, -1, -1):
-        if dp[t] <= W:
-            return t
+            table[v:top + 1] = window
+        reach = top
+    for total in range(reach, -1, -1):
+        if table[total] <= cap:
+            return total
     return 0
 
 
-SH = 1 << 40
-
-
-def gen(items):
-    out = [0]
+def subset_sums(items):
+    packed = [0]
     for w, v in items:
-        ew = w << 40
-        out += [x + ew + v for x in out]
-    return out
+        step = (w << SHIFT) + v
+        packed += [p + step for p in packed]
+    return packed
 
 
-def mitm(items, W):
-    h = len(items) >> 1
-    a = gen(items[:h])
-    b = gen(items[h:])
-    a.sort()
-    ws = []
-    vs = []
-    top = -1
-    mask = SH - 1
-    for x in a:
-        v = x & mask
-        if v > top:
-            top = v
-            ws.append(x >> 40)
-            vs.append(v)
-    b.sort()
-    best = 0
-    i = len(ws) - 1
-    for x in b:
-        room = W - (x >> 40)
-        while i >= 0 and ws[i] > room:
-            i -= 1
-        if i < 0:
+def meet_in_middle(items, cap):
+    half = len(items) // 2
+    left = subset_sums(items[:half])
+    right = subset_sums(items[half:])
+    left.sort()
+    weights = []
+    values = []
+    ceiling = -1
+    for p in left:
+        v = p & LOW
+        if v > ceiling:
+            ceiling = v
+            weights.append(p >> SHIFT)
+            values.append(v)
+    right.sort()
+    answer = 0
+    idx = len(weights) - 1
+    for p in right:
+        room = cap - (p >> SHIFT)
+        while idx >= 0 and weights[idx] > room:
+            idx -= 1
+        if idx < 0:
             break
-        t = (x & mask) + vs[i]
-        if t > best:
-            best = t
-    return best
+        cand = (p & LOW) + values[idx]
+        if cand > answer:
+            answer = cand
+    return answer
 
 
-def cap_by_weight(items, W):
-    d = {}
-    for w, v in items:
-        lst = d.get(w)
-        if lst is None:
-            d[w] = [v]
-        else:
-            lst.append(v)
-    out = []
-    for w, vs in d.items():
-        c = W // w
-        if len(vs) > c:
-            vs.sort(reverse=True)
-            del vs[c:]
-        out.extend([(w, v) for v in vs])
-    return out
-
-
-def cap_by_value(items, totv):
-    d = {}
-    for w, v in items:
-        lst = d.get(v)
-        if lst is None:
-            d[v] = [w]
-        else:
-            lst.append(w)
-    out = []
-    for v, ws in d.items():
-        c = totv // v
-        if len(ws) > c:
-            ws.sort()
-            del ws[c:]
-        out.extend([(w, v) for w in ws])
-    return out
-
-
-def bb(items, W, cap=300000):
-    """Depth-first branch and bound; None if the node cap is hit."""
-    items = sorted(items, key=lambda t: t[1] / t[0], reverse=True)
-    ws = [w for w, _ in items]
-    vs = [v for _, v in items]
-    n = len(ws)
-    suf = [0] * (n + 1)
+def bound_search(items, cap, node_limit=300000):
+    """Depth-first branch and bound; None once the node limit runs out."""
+    items = keep_undominated(items)
+    items = sorted(items, key=lambda p: p[1] / p[0] if p[0] else float("inf"), reverse=True)
+    n = len(items)
+    weights = [w for w, _ in items]
+    values = [v for _, v in items]
+    suffix = [0] * (n + 1)
     for i in range(n - 1, -1, -1):
-        suf[i] = suf[i + 1] + vs[i]
-    # greedy incumbent: take in ratio order while it fits
+        suffix[i] = suffix[i + 1] + values[i]
     best = 0
-    left = W
+    room = cap
     for w, v in items:
-        if w <= left:
-            left -= w
+        if w <= room:
+            room -= w
             best += v
-    nodes = 0
+    seen = 0
     stack = [(0, 0, 0)]
     while stack:
-        i, w, v = stack.pop()
-        nodes += 1
-        if nodes > cap:
+        i, used, gain = stack.pop()
+        seen += 1
+        if seen > node_limit:
             return None
-        if v > best:
-            best = v
-        if i >= n or v + suf[i] <= best:
+        if gain > best:
+            best = gain
+        if i >= n or gain + suffix[i] <= best:
             continue
-        # fractional bound over the remaining items in ratio order
-        room = W - w
-        ub = v
+        room = cap - used
+        bound = gain
         j = i
-        while j < n and ws[j] <= room:
-            room -= ws[j]
-            ub += vs[j]
+        while j < n and weights[j] <= room:
+            room -= weights[j]
+            bound += values[j]
             j += 1
         if j < n:
-            ub += room * vs[j] // ws[j]
-        if ub <= best:
+            bound += room * values[j] // weights[j]
+        if bound <= best:
             continue
-        if v + vs[i] > best and ws[i] <= W - w:
-            nv = v + vs[i]
-            stack.append((i + 1, w + ws[i], nv))
-        stack.append((i + 1, w, v))
+        if weights[i] <= cap - used and gain + values[i] > best:
+            stack.append((i + 1, used + weights[i], gain + values[i]))
+        stack.append((i + 1, used, gain))
     return best
 
 
-def frontier(items, W, max_states=200000, max_ops=3000000):
-    """Exact Pareto DP over (capacity -> best value); None if it grows too big or too slow."""
-    cur = {0: 0}
-    ops = 0
+def pareto_search(items, cap, state_limit=200000, op_limit=3000000):
+    """Exact DP over the Pareto frontier; None if it grows too big or slow."""
+    frontier = {0: 0}
+    work = 0
     for w, v in items:
-        ops += len(cur)
-        if ops > max_ops:
+        work += len(frontier)
+        if work > op_limit:
             return None
-        nxt = dict(cur)
-        for c, val in cur.items():
+        grown = dict(frontier)
+        for c, val in frontier.items():
             nc = c + w
-            if nc <= W and val + v > nxt.get(nc, -1):
-                nxt[nc] = val + v
-        keep = {}
-        top = -1
-        for c in sorted(nxt):
-            x = nxt[c]
-            if x > top:
-                top = x
-                keep[c] = x
-        cur = keep
-        if len(cur) > max_states:
+            if nc <= cap and val + v > grown.get(nc, -1):
+                grown[nc] = val + v
+        trimmed = {}
+        ceiling = -1
+        for c in sorted(grown):
+            x = grown[c]
+            if x > ceiling:
+                ceiling = x
+                trimmed[c] = x
+        frontier = trimmed
+        if len(frontier) > state_limit:
             return None
-    return max(cur.values())
+    return max(frontier.values())
 
 
-def solve(items, W):
+def trim_copies(items, limit, by_weight):
+    """A knapsack holds at most limit // w copies of a w-weight item."""
+    groups = {}
+    for w, v in items:
+        key, other = (w, v) if by_weight else (v, w)
+        groups.setdefault(key, []).append(other)
+    kept = []
+    for key, others in groups.items():
+        if key:
+            room = limit // key
+            if len(others) > room:
+                others.sort(reverse=by_weight)
+                del others[room:]
+        if by_weight:
+            kept.extend((key, o) for o in others)
+        else:
+            kept.extend((o, key) for o in others)
+    return kept
+
+
+def solve(items, cap):
     if not items:
         return 0
-    totw = 0
-    totv = 0
-    maxw = 0
+    total_w = 0
+    total_v = 0
     for w, v in items:
-        totw += w
-        totv += v
-        if w > maxw:
-            maxw = w
-    if totw <= W:
-        return totv
+        total_w += w
+        total_v += v
+    if total_w <= cap:
+        return total_v
     n = len(items)
-    # element-operation estimates; the brief promises one of them fits.
-    # A DP over capacities only pays off when the reachable capacities are few:
-    # with W far above the total weight every capacity past totw is unreachable.
-    Wc = min(W, totw)
-    c_caps = n * (Wc + 1) if Wc <= 5000000 else None
-    c_vals = n * totv if totv <= 5000000 else None
-    c_mitm = (3 << ((n + 1) >> 1)) if n <= 36 else None
-    costs = []
-    if c_caps is not None:
-        costs.append((c_caps, 0))
-    if c_vals is not None:
-        costs.append((c_vals, 1))
-    if c_mitm is not None:
-        costs.append((c_mitm, 2))
-    if not costs:
-        # nothing promised fits: Pareto frontier, branch and bound, then a table
-        r = frontier(items, W)
-        if r is not None:
-            return r
-        r = bb(items, W)
-        if r is not None:
-            return r
-        if n * totv <= n * (Wc + 1):
-            return dp_vals(items, W, totv)
-        return dp_caps(items, Wc)
-    kind = min(costs)[1]
-    if kind == 0:
-        if n > Wc:
-            items = cap_by_weight(items, Wc)
-        if len(items) * (Wc + 1) > 1000000:
-            r = frontier(items, W)
-            if r is None:
-                r = bb(items, W)
-            if r is not None:
-                return r
-        return dp_caps(items, Wc)
-    if kind == 1:
-        if n > totv:
-            items = cap_by_value(items, totv)
-        return dp_vals(items, W, totv)
-    return mitm(items, W)
+    eff_cap = min(cap, total_w)
+    # element counts of each exact method; the brief promises one of them fits
+    plans = []
+    if n * (eff_cap + 1) <= 5000000:
+        plans.append((n * (eff_cap + 1), 0))
+    if n * total_v <= 5000000:
+        plans.append((n * total_v, 1))
+    if n <= 36:
+        plans.append((3 << ((n + 1) >> 1), 2))
+    if not plans:
+        found = pareto_search(items, cap)
+        if found is not None:
+            return found
+        found = bound_search(items, cap)
+        if found is not None:
+            return found
+        if total_v <= eff_cap:
+            return best_by_value(items, cap, total_v)
+        return best_by_capacity(items, eff_cap)
+    plan = min(plans)[1]
+    if plan == 0:
+        work = trim_copies(items, eff_cap, True) if n > eff_cap else items
+        if len(work) * (eff_cap + 1) > 1000000:
+            found = pareto_search(work, cap)
+            if found is None:
+                found = bound_search(work, cap)
+            if found is not None:
+                return found
+        return best_by_capacity(work, eff_cap)
+    if plan == 1:
+        work = trim_copies(items, total_v, False) if n > total_v else items
+        return best_by_value(work, cap, total_v)
+    return meet_in_middle(items, cap)
 
 
 def main():
-    ind = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    outd = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    for name in os.listdir(ind):
+    source = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    sink = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    for name in os.listdir(source):
         if not name.endswith(".in"):
             continue
-        nums = list(map(int, open(os.path.join(ind, name), "rb").read().split()))
-        p = 0
-        T = nums[p]
-        p += 1
-        res = []
-        for _ in range(T):
-            N = nums[p]
-            W = nums[p + 1]
-            p += 2
-            q = p + 2 * N
-            ws = nums[p:q:2]
-            vs = nums[p + 1:q:2]
-            p = q
-            items = [(w, v) for w, v in zip(ws, vs) if w <= W and v > 0]
-            res.append(str(solve(items, W)))
-        with open(os.path.join(outd, name[:-3] + ".out"), "w") as f:
-            f.write("\n".join(res) + "\n")
+        blob = list(map(int, open(os.path.join(source, name), "rb").read().split()))
+        pos = 0
+        cases = blob[pos]
+        pos += 1
+        answers = []
+        for _ in range(cases):
+            items, cap, pos = parse_case(blob, pos)
+            answers.append(str(solve(items, cap)))
+        with open(os.path.join(sink, name[:-3] + ".out"), "w") as fh:
+            fh.write("\n".join(answers) + "\n")
 
 
 if __name__ == "__main__":
