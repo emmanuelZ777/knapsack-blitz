@@ -1,5 +1,6 @@
 """Exact 0/1 knapsack, any mix of the four bounds the brief promises."""
 import os
+from bisect import bisect_right
 
 SHIFT = 40
 LOW = (1 << SHIFT) - 1
@@ -16,18 +17,6 @@ def parse_case(blob, pos):
     values = blob[pos + 1:stop:2]
     items = [(w, v) for w, v in zip(weights, values) if w <= cap and v > 0]
     return items, cap, stop
-
-
-def keep_undominated(items):
-    """An item no heavier and no less valuable makes another useless."""
-    items = sorted(items, key=lambda p: (p[0], -p[1]))
-    kept = []
-    floor = -1
-    for w, v in items:
-        if v > floor:
-            kept.append((w, v))
-            floor = v
-    return kept
 
 
 def best_by_capacity(items, cap):
@@ -96,16 +85,17 @@ def meet_in_middle(items, cap):
     return answer
 
 
-def bound_search(items, cap, node_limit=300000):
-    """Depth-first branch and bound; None once the node limit runs out."""
-    items = keep_undominated(items)
+def bound_search(items, cap, node_limit=200000):
+    """Depth-first branch and bound on the fractional bound; None past the node limit."""
     items = sorted(items, key=lambda p: p[1] / p[0] if p[0] else float("inf"), reverse=True)
     n = len(items)
     weights = [w for w, _ in items]
     values = [v for _, v in items]
-    suffix = [0] * (n + 1)
-    for i in range(n - 1, -1, -1):
-        suffix[i] = suffix[i + 1] + values[i]
+    total_w = [0] * (n + 1)
+    total_v = [0] * (n + 1)
+    for i in range(n):
+        total_w[i + 1] = total_w[i] + weights[i]
+        total_v[i + 1] = total_v[i] + values[i]
     best = 0
     room = cap
     for w, v in items:
@@ -121,49 +111,56 @@ def bound_search(items, cap, node_limit=300000):
             return None
         if gain > best:
             best = gain
-        if i >= n or gain + suffix[i] <= best:
+        if i >= n or gain + total_v[n] - total_v[i] <= best:
             continue
         room = cap - used
-        bound = gain
-        j = i
-        while j < n and weights[j] <= room:
-            room -= weights[j]
-            bound += values[j]
-            j += 1
+        j = bisect_right(total_w, room + total_w[i]) - 1
+        bound = gain + total_v[j] - total_v[i]
         if j < n:
-            bound += room * values[j] // weights[j]
+            bound += (room - total_w[j] + total_w[i]) * values[j] // weights[j]
         if bound <= best:
             continue
-        if weights[i] <= cap - used and gain + values[i] > best:
-            stack.append((i + 1, used + weights[i], gain + values[i]))
         stack.append((i + 1, used, gain))
+        if weights[i] <= room:
+            stack.append((i + 1, used + weights[i], gain + values[i]))
     return best
 
 
-def pareto_search(items, cap, state_limit=200000, op_limit=3000000):
+def pareto_search(items, cap, state_limit=200000, op_limit=1000000):
     """Exact DP over the Pareto frontier; None if it grows too big or slow."""
-    frontier = {0: 0}
+    caps = [0]
+    vals = [0]
     work = 0
     for w, v in items:
-        work += len(frontier)
+        k = len(caps)
+        work += k
         if work > op_limit:
             return None
-        grown = dict(frontier)
-        for c, val in frontier.items():
-            nc = c + w
-            if nc <= cap and val + v > grown.get(nc, -1):
-                grown[nc] = val + v
-        trimmed = {}
+        nc = []
+        nv = []
+        i = j = 0
         ceiling = -1
-        for c in sorted(grown):
-            x = grown[c]
-            if x > ceiling:
+        while i < k or j < k:
+            if j >= k or (i < k and caps[i] <= caps[j] + w):
+                c = caps[i]
+                x = vals[i]
+                i += 1
+            else:
+                c = caps[j] + w
+                x = vals[j] + v
+                j += 1
+            if c <= cap and x > ceiling:
+                if nc and nc[-1] == c:
+                    nv[-1] = x
+                else:
+                    nc.append(c)
+                    nv.append(x)
                 ceiling = x
-                trimmed[c] = x
-        frontier = trimmed
-        if len(frontier) > state_limit:
+        caps = nc
+        vals = nv
+        if len(caps) > state_limit:
             return None
-    return max(frontier.values())
+    return vals[-1]
 
 
 def trim_copies(items, limit, by_weight):
@@ -207,10 +204,13 @@ def solve(items, cap):
     if n <= 36:
         plans.append((3 << ((n + 1) >> 1), 2))
     if not plans:
+        found = bound_search(items, cap, 200000)
+        if found is not None:
+            return found
         found = pareto_search(items, cap)
         if found is not None:
             return found
-        found = bound_search(items, cap)
+        found = bound_search(items, cap, 2000000)
         if found is not None:
             return found
         if total_v <= eff_cap:
@@ -220,9 +220,9 @@ def solve(items, cap):
     if plan == 0:
         work = trim_copies(items, eff_cap, True) if n > eff_cap else items
         if len(work) * (eff_cap + 1) > 1000000:
-            found = pareto_search(work, cap)
+            found = bound_search(work, cap, 50000)
             if found is None:
-                found = bound_search(work, cap)
+                found = pareto_search(work, cap)
             if found is not None:
                 return found
         return best_by_capacity(work, eff_cap)
