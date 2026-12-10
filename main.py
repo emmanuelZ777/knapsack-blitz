@@ -1,254 +1,166 @@
-"""Exact 0/1 knapsack, any mix of the four bounds the brief promises."""
 import os
-from bisect import bisect_right
+from bisect import bisect_right as br
+from itertools import accumulate as ac
 
-SHIFT = 40
-LOW = (1 << SHIFT) - 1
-UNSET = 1 << 62
-
-
-def parse_case(blob, pos):
-    """Pull one (items, capacity) case out of the flattened input."""
-    n = blob[pos]
-    cap = blob[pos + 1]
-    pos += 2
-    stop = pos + 2 * n
-    weights = blob[pos:stop:2]
-    values = blob[pos + 1:stop:2]
-    items = [(w, v) for w, v in zip(weights, values) if w <= cap and v > 0]
-    return items, cap, stop
+S = 40
+L = (1 << S) - 1
 
 
-def best_by_capacity(items, cap):
-    table = [0] * (cap + 1)
-    for w, v in items:
-        for c in range(cap, w - 1, -1):
-            cand = table[c - w] + v
-            if cand > table[c]:
-                table[c] = cand
-    return table[cap]
+def parse(b, p):
+    n, c, p = b[p], b[p + 1], p + 2
+    e = p + 2 * n
+    return [(w, v) for w, v in zip(b[p:e:2], b[p + 1:e:2]) if w <= c and v > 0], c, e
 
 
-def best_by_value(items, cap, value_sum):
-    table = [UNSET] * (value_sum + 1)
-    table[0] = 0
-    reach = 0
-    for w, v in items:
-        top = reach + v
-        window = table[:top + 1 - v]
-        if w:
-            moved = [x + w for x in window]
-            table[v:top + 1] = [a if a < b else b for a, b in zip(table[v:top + 1], moved)]
-        else:
-            table[v:top + 1] = window
-        reach = top
-    for total in range(reach, -1, -1):
-        if table[total] <= cap:
-            return total
-    return 0
+def dpc(it, c):
+    t = [0] * (c + 1)
+    h = c + 1
+    for w, v in it:
+        t[w:] = list(map(max, t[w:], [x + v for x in t[:h - w]]))
+    return t[c]
 
 
-def subset_sums(items):
-    packed = [0]
-    for w, v in items:
-        step = (w << SHIFT) + v
-        packed += [p + step for p in packed]
-    return packed
+def dpv(it, c, tv):
+    t = [1 << 62] * (tv + 1)
+    t[0] = 0
+    r = 0
+    for w, v in it:
+        q = r + v
+        t[v:q + 1] = list(map(min, t[v:q + 1], [x + w for x in t[:q + 1 - v]]))
+        r = q
+    while t[r] > c:
+        r -= 1
+    return r
 
 
-def meet_in_middle(items, cap):
-    half = len(items) // 2
-    left = subset_sums(items[:half])
-    right = subset_sums(items[half:])
-    left.sort()
-    weights = []
-    values = []
-    ceiling = -1
-    for p in left:
-        v = p & LOW
-        if v > ceiling:
-            ceiling = v
-            weights.append(p >> SHIFT)
-            values.append(v)
-    right.sort()
-    answer = 0
-    idx = len(weights) - 1
-    for p in right:
-        room = cap - (p >> SHIFT)
-        while idx >= 0 and weights[idx] > room:
-            idx -= 1
-        if idx < 0:
+def mitm(it, c):
+    h = len(it) // 2
+    a, b = [0], [0]
+    for w, v in it[:h]:
+        a += [x + (w << S) + v for x in a]
+    for w, v in it[h:]:
+        b += [x + (w << S) + v for x in b]
+    a.sort()
+    ws, vs, top = [], [], -1
+    for p in a:
+        v = p & L
+        if v > top:
+            top = v
+            ws.append(p >> S)
+            vs.append(v)
+    b.sort()
+    ans = 0
+    j = len(ws) - 1
+    for p in b:
+        r = c - (p >> S)
+        while j >= 0 and ws[j] > r:
+            j -= 1
+        if j < 0:
             break
-        cand = (p & LOW) + values[idx]
-        if cand > answer:
-            answer = cand
-    return answer
+        ans = max(ans, (p & L) + vs[j])
+    return ans
 
 
-def bound_search(items, cap, node_limit=200000):
-    """Depth-first branch and bound on the fractional bound; None past the node limit."""
-    items = sorted(items, key=lambda p: p[1] / p[0] if p[0] else float("inf"), reverse=True)
-    n = len(items)
-    weights = [w for w, _ in items]
-    values = [v for _, v in items]
-    total_w = [0] * (n + 1)
-    total_v = [0] * (n + 1)
-    for i in range(n):
-        total_w[i + 1] = total_w[i] + weights[i]
-        total_v[i + 1] = total_v[i] + values[i]
-    best = 0
-    room = cap
-    for w, v in items:
-        if w <= room:
-            room -= w
+def bb(it, c, lim=200000):
+    it = sorted(it, key=lambda p: p[1] / p[0] if p[0] else 1e300, reverse=True)
+    n = len(it)
+    W, V = zip(*it)
+    tw = [0] + list(ac(W))
+    tv = [0] + list(ac(V))
+    best, r = 0, c
+    for w, v in it:
+        if w <= r:
+            r -= w
             best += v
     seen = 0
-    stack = [(0, 0, 0)]
-    while stack:
-        i, used, gain = stack.pop()
+    st = [(0, 0, 0)]
+    while st:
+        i, u, g = st.pop()
         seen += 1
-        if seen > node_limit:
-            return None
-        if gain > best:
-            best = gain
-        if i >= n or gain + total_v[n] - total_v[i] <= best:
+        if seen > lim:
+            return
+        if g > best:
+            best = g
+        if i >= n or g + tv[n] - tv[i] <= best:
             continue
-        room = cap - used
-        j = bisect_right(total_w, room + total_w[i]) - 1
-        bound = gain + total_v[j] - total_v[i]
+        r = c - u
+        j = br(tw, r + tw[i]) - 1
+        z = g + tv[j] - tv[i]
         if j < n:
-            bound += (room - total_w[j] + total_w[i]) * values[j] // weights[j]
-        if bound <= best:
+            z += (r - tw[j] + tw[i]) * V[j] // W[j]
+        if z <= best:
             continue
-        stack.append((i + 1, used, gain))
-        if weights[i] <= room:
-            stack.append((i + 1, used + weights[i], gain + values[i]))
+        st.append((i + 1, u, g))
+        if W[i] <= r:
+            st.append((i + 1, u + W[i], g + V[i]))
     return best
 
 
-def pareto_search(items, cap, state_limit=200000, op_limit=1000000):
-    """Exact DP over the Pareto frontier; None if it grows too big or slow."""
-    caps = [0]
-    vals = [0]
+def pareto(it, c, ol=1000000):
+    cs, vs = [0], [0]
     work = 0
-    for w, v in items:
-        k = len(caps)
+    for w, v in it:
+        k = len(cs)
         work += k
-        if work > op_limit:
-            return None
-        nc = []
-        nv = []
+        if work > ol:
+            return
+        nc, nv, top = [], [], -1
         i = j = 0
-        ceiling = -1
         while i < k or j < k:
-            if j >= k or (i < k and caps[i] <= caps[j] + w):
-                c = caps[i]
-                x = vals[i]
-                i += 1
+            if j >= k or (i < k and cs[i] <= cs[j] + w):
+                x, y, i = cs[i], vs[i], i + 1
             else:
-                c = caps[j] + w
-                x = vals[j] + v
-                j += 1
-            if c <= cap and x > ceiling:
-                if nc and nc[-1] == c:
-                    nv[-1] = x
+                x, y, j = cs[j] + w, vs[j] + v, j + 1
+            if x <= c and y > top:
+                if nc and nc[-1] == x:
+                    nv[-1] = y
                 else:
-                    nc.append(c)
-                    nv.append(x)
-                ceiling = x
-        caps = nc
-        vals = nv
-        if len(caps) > state_limit:
-            return None
-    return vals[-1]
+                    nc.append(x)
+                    nv.append(y)
+                top = y
+        cs, vs = nc, nv
+    return vs[-1]
 
 
-def trim_copies(items, limit, by_weight):
-    """A knapsack holds at most limit // w copies of a w-weight item."""
-    groups = {}
-    for w, v in items:
-        key, other = (w, v) if by_weight else (v, w)
-        groups.setdefault(key, []).append(other)
-    kept = []
-    for key, others in groups.items():
-        if key:
-            room = limit // key
-            if len(others) > room:
-                others.sort(reverse=by_weight)
-                del others[room:]
-        if by_weight:
-            kept.extend((key, o) for o in others)
-        else:
-            kept.extend((o, key) for o in others)
-    return kept
-
-
-def solve(items, cap):
-    if not items:
+def solve(it, c):
+    if not it:
         return 0
-    total_w = 0
-    total_v = 0
-    for w, v in items:
-        total_w += w
-        total_v += v
-    if total_w <= cap:
-        return total_v
-    n = len(items)
-    eff_cap = min(cap, total_w)
-    # element counts of each exact method; the brief promises one of them fits
-    plans = []
-    if n * (eff_cap + 1) <= 5000000:
-        plans.append((n * (eff_cap + 1), 0))
-    if n * total_v <= 5000000:
-        plans.append((n * total_v, 1))
-    if n <= 36:
-        plans.append((3 << ((n + 1) >> 1), 2))
-    if not plans:
-        found = bound_search(items, cap, 200000)
-        if found is not None:
-            return found
-        found = pareto_search(items, cap)
-        if found is not None:
-            return found
-        found = bound_search(items, cap, 2000000)
-        if found is not None:
-            return found
-        if total_v <= eff_cap:
-            return best_by_value(items, cap, total_v)
-        return best_by_capacity(items, eff_cap)
-    plan = min(plans)[1]
-    if plan == 0:
-        work = trim_copies(items, eff_cap, True) if n > eff_cap else items
-        if len(work) * (eff_cap + 1) > 1000000:
-            found = bound_search(work, cap, 50000)
-            if found is None:
-                found = pareto_search(work, cap)
-            if found is not None:
-                return found
-        return best_by_capacity(work, eff_cap)
-    if plan == 1:
-        work = trim_copies(items, total_v, False) if n > total_v else items
-        return best_by_value(work, cap, total_v)
-    return meet_in_middle(items, cap)
+    tw, tv = sum(p[0] for p in it), sum(p[1] for p in it)
+    if tw <= c:
+        return tv
+    n = len(it)
+    ec = min(c, tw)
+    k = ec + 1
+    est, kind = min((n * k, 0), (n * tv, 1), (3 << ((n + 1) >> 1), 2) if n <= 36 else (1 << 62, 2))
+    if est > 5000000:
+        r = bb(it, c, 200000)
+        if r is None:
+            r = pareto(it, c)
+        if r is None:
+            r = bb(it, c, 2000000)
+        return r if r is not None else (dpv(it, c, tv) if tv <= ec else dpc(it, ec))
+    if est > 20000:
+        r = bb(it, c, min(50000, est // 20))
+        if r is not None:
+            return r
+    if kind == 0:
+        return dpc(it, ec)
+    if kind == 1:
+        return dpv(it, c, tv)
+    return mitm(it, c)
 
 
 def main():
-    source = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    sink = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    for name in os.listdir(source):
-        if not name.endswith(".in"):
-            continue
-        blob = list(map(int, open(os.path.join(source, name), "rb").read().split()))
-        pos = 0
-        cases = blob[pos]
-        pos += 1
-        answers = []
-        for _ in range(cases):
-            items, cap, pos = parse_case(blob, pos)
-            answers.append(str(solve(items, cap)))
-        with open(os.path.join(sink, name[:-3] + ".out"), "w") as fh:
-            fh.write("\n".join(answers) + "\n")
+    a, b = [os.environ.get("MAKEFUN_%s_DIR" % k, "/" + k.lower()) for k in ("INPUT", "OUTPUT")]
+    for f in os.listdir(a):
+        if f.endswith(".in"):
+            d = list(map(int, open(a + "/" + f, "rb").read().split()))
+            p = 1
+            o = []
+            for _ in range(d[0]):
+                it, c, p = parse(d, p)
+                o.append(str(solve(it, c)))
+            open(b + "/" + f[:-3] + ".out", "w").write("\n".join(o) + "\n")
 
 
-if __name__ == "__main__":
-    main()
+if __name__ == "__main__": main()
